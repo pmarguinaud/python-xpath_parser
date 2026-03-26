@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.backends.legacy:build"
+
+[project]
+name = "xpath-parser"
+version = "0.1.0"
+description = "Parseur XPath 1.0 avec AST modifiable — équivalent Python de XML::XPath::Parser (Perl)"
+readme = "README.md"
+requires-python = ">=3.8"
+license = { text = "MIT" }
+
+[project.optional-dependencies]
+dev = ["pytest>=7"]
+
+[tool.setuptools]
+py-modules = ["xpath_parser"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
