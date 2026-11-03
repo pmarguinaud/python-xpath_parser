@@ -24,6 +24,43 @@ class XPathNode:
         raise NotImplementedError(type(self).__name__)
 
 
+# Precedence of the binary operators of XPath 1.0, lowest first. as_string writes
+# parentheses where the tree needs them: a child binds less than its parent, or as
+# much on the right (all these operators group to the left).
+_PRECEDENCE = {
+    'or': 1, 'and': 2, '=': 3, '!=': 3, '<': 4, '>': 4, '<=': 4, '>=': 4,
+    '+': 5, '-': 5, '*': 6, 'div': 6, 'mod': 6, 'unary-': 7, '|': 8,
+}
+_PRIMARY = 9
+_SPACED = frozenset(['or', 'and', 'div', 'mod'])
+
+
+def _precedence(node):
+    """Precedence of a node as an operand."""
+    if isinstance(node, Expr):
+        if node.op is not None:
+            return _PRECEDENCE[node.op]
+        if node.predicates:
+            return _PRIMARY             # a filter expression: (...)[...]
+        return _precedence(node.lhs)
+    return _PRIMARY
+
+
+def _operand(node, minimum):
+    """node.as_string(), in parentheses if it binds less than minimum."""
+    text = node.as_string()
+    return '(' + text + ')' if _precedence(node) < minimum else text
+
+
+def _primary(node):
+    """node.as_string() as a primary expression, before a predicate or a path."""
+    if isinstance(node, (Literal, Number, VariableReference, Function)):
+        return node.as_string()
+    if isinstance(node, Expr) and node.op is None and not node.predicates:
+        return _primary(node.lhs)
+    return '(' + node.as_string() + ')'
+
+
 class Expr(XPathNode):
     """
     Nœud d'expression — miroir de XML::XPath::Expr.
@@ -48,10 +85,25 @@ class Expr(XPathNode):
     def as_string(self):
         if self.op is None:
             s = self.lhs.as_string() if self.lhs is not None else ''
-        elif self.op == 'unary-':
-            s = '-' + self.lhs.as_string()
+            if self.predicates:
+                s = _primary(self.lhs)
         else:
-            s = self.lhs.as_string() + self.op + self.rhs.as_string()
+            if self.op == 'unary-':
+                operand = _operand(self.lhs, _PRECEDENCE['unary-'])
+                # '- -1', not '--1'
+                s = '- ' + operand if operand.startswith('-') else '-' + operand
+            else:
+                prec = _PRECEDENCE[self.op]
+                lhs = _operand(self.lhs, prec)
+                rhs = _operand(self.rhs, prec + 1)
+                # Spaces around the word operators, which would join the names around
+                # them, and around '-' after a name, of which it would be part.
+                if self.op in _SPACED or (self.op == '-' and lhs[-1:] not in (')', ']', '"', "'")):
+                    s = lhs + ' ' + self.op + ' ' + rhs
+                else:
+                    s = lhs + self.op + rhs
+            if self.predicates:
+                s = '(' + s + ')'
         for p in self.predicates:
             s += '[' + p.as_string() + ']'
         return s
@@ -83,7 +135,7 @@ class LocationPath(XPathNode):
     def __getitem__(self, i): return self.steps[i]
 
     def as_string(self):
-        return ''.join(sep + step.as_string()
+        return ''.join(sep + (step.as_string() if isinstance(step, Step) else _primary(step))
                        for sep, step in zip(self.seps, self.steps))
 
 
@@ -123,7 +175,10 @@ class Step(XPathNode):
             ax = ''
 
         # Test de nœud
-        if self.test:
+        if self.test == 'processing-instruction' and self.literal is not None:
+            quote = "'" if '"' in self.literal else '"'
+            nt = self.test + '(' + quote + self.literal + quote + ')'
+        elif self.test:
             nt = self.test + '()'
         elif self.literal is not None:
             nt = self.literal
@@ -144,6 +199,11 @@ class Number(XPathNode):
     def as_string(self):
         if isinstance(self.value, float) and self.value == int(self.value):
             return str(int(self.value))
+        if isinstance(self.value, float):
+            text = repr(self.value)
+            if 'e' in text or 'E' in text:
+                text = ('%.20f' % self.value).rstrip('0')
+            return text
         return str(self.value)
 
 
@@ -504,7 +564,7 @@ class _Parser:
         if t.type == TK_NAME and self._peek(1).type == TK_LPAREN:
             if t.value in _NODE_TYPES:
                 return self._location_path()
-            return self._filter_expr()
+            return self._filter_path(self._filter_expr())
 
         # '*' → NameTest
         if t.type == TK_STAR:
@@ -515,7 +575,19 @@ class _Parser:
             return self._location_path()
 
         # Reste : expression filtre (variable, parenthèse, littéral, nombre)
-        return self._filter_expr()
+        return self._filter_path(self._filter_expr())
+
+    def _filter_path(self, filt):
+        """A filter expression followed by '/' or '//' and a relative path: the filter is
+        the first element of a LocationPath, as in XML::XPath."""
+        if self._peek().type not in (TK_SLASH, TK_DSLASH):
+            return filt
+        path = LocationPath()
+        path._append(filt, '')
+        while self._peek().type in (TK_SLASH, TK_DSLASH):
+            sep = '//' if self._consume().type == TK_DSLASH else '/'
+            path._append(self._step(), sep)
+        return path
 
     def _filter_expr(self):
         primary = self._primary_expr()
